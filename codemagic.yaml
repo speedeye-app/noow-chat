@@ -1316,7 +1316,8 @@ workflows:
                 CAPPluginMethod(name: "voiceSpeaker", returnType: CAPPluginReturnPromise),
                 CAPPluginMethod(name: "voiceCamera", returnType: CAPPluginReturnPromise),
                 CAPPluginMethod(name: "voiceFlip", returnType: CAPPluginReturnPromise),
-                CAPPluginMethod(name: "voiceStage", returnType: CAPPluginReturnPromise)
+                CAPPluginMethod(name: "voiceStage", returnType: CAPPluginReturnPromise),
+                CAPPluginMethod(name: "hearTone", returnType: CAPPluginReturnPromise)
             ]
 
             override public func load() {
@@ -1413,6 +1414,25 @@ workflows:
                 DispatchQueue.main.async {
                     NoowVoice.shared.placeStage(on && w > 40 && h > 40 ? CGRect(x: x, y: y, width: w, height: h) : nil)
                     call.resolve()
+                }
+            }
+
+            // Lets the person hear a ringtone or message tone in Settings. Played by the app, so the iPhone shows no music player.
+            private var sample: AVAudioPlayer?
+            @objc func hearTone(_ call: CAPPluginCall) {
+                let name = call.getString("name") ?? ""
+                DispatchQueue.main.async {
+                    self.sample?.stop()
+                    self.sample = nil
+                    guard NoowVoice.shared.call == nil, name.range(of: "^noow-(ring|msg)-[a-z]{2,12}$", options: .regularExpression) != nil,
+                          let path = Bundle.main.path(forResource: name + ".wav", ofType: nil),
+                          let p = try? AVAudioPlayer(contentsOf: URL(fileURLWithPath: path)) else { call.resolve(["ok": false]); return }
+                    try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                    self.sample = p
+                    p.play()
+                    // a ringtone file repeats for 12 seconds: a short part is enough to choose
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3.4) { [weak self, weak p] in if let p = p, self?.sample === p { p.stop(); self?.sample = nil } }
+                    call.resolve(["ok": true])
                 }
             }
 
