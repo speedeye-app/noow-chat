@@ -897,6 +897,23 @@
     var fg = el('button', 'ghost', 'Forgot PIN?'); fg.type = 'button'; fg.style.cssText = 'border:0;margin-top:26px'; b.appendChild(fg)
     fg.onclick = function () { if (confirm('Without the PIN this phone can not open the old messages. The chat is cleared here and you confirm your number again with a new code.\n\nClear the chat on this phone?')) { done = true; wipeChat(); register() } }
   }
+  function easyPin(code) { return /^(\d)\1+$/.test(code) || '01234567890'.indexOf(code) >= 0 || '09876543210'.indexOf(code) >= 0 }
+  function numPin(then) {
+    view = 'settings:numpin'
+    var b = frame('PIN for my number', null, function () { settingsView('security') }), first = null
+    pinPad(b, 'Choose a 6-digit PIN', 6, function (code, a) {
+      if (easyPin(code)) { a.clear(true); a.say('Too easy. Choose another PIN.'); return }
+      if (!first) { first = code; a.clear(); a.say('Write the PIN again'); return }
+      if (first !== code) { first = null; a.clear(true); a.say('Not the same. Choose a 6-digit PIN'); return }
+      a.say('Saving…')
+      numHash(me.phone, code).then(function (h) { return rpc('noow_chat_regpin', {p_pin: h}) }).then(function (r) {
+        if (view !== 'settings:numpin') return
+        if (r && r.ok && r.on) { then(); return }
+        first = null; a.clear(true); a.say(errText(r))
+      })
+    })
+    b.appendChild(el('p', 'cdf', 'Remember this PIN. You need it when you sign in on a new phone. We can not tell it to you.'))
+  }
   function newPin(then) {
     view = 'settings:pin'
     var b = frame('New PIN', null, function () { settingsView('security') }), first = null
@@ -1033,8 +1050,36 @@
     }
     nm.focus()
   }
-  function regFinish(name, fail) {
-    loadKeys().then(function (kp) { return rpc('noow_chat_register', {p_phone: regPhone, p_name: name, p_pubkey: kp.pub}) }, function () { return {error: 'no_keys'} }).then(function (r) {
+  /* PIN for the number: a stolen SMS code is not enough to take the number. The server gets only a slow hash, never the digits. */
+  function numHash(phone, pin) { return slowHash(pin, b64(te.encode('noow-number-pin:' + phone))) }
+  function waitLong(sec) { return sec > 5400 ? Math.ceil(sec / 3600) + ' hours' : sec > 90 ? Math.ceil(sec / 60) + ' min' : sec + ' s' }
+  function regPin(name, r) {
+    view = 'regpin'
+    var f = regFrame('This number has a PIN', '', register), b = f.b, sub = f.head()
+    sub.textContent = 'Write the PIN that you chose in Settings → Security on your old phone.'
+    var ask = 'Enter the PIN', say = function (a, x) {
+      if (x.error === 'pin_wait') { a.clear(true); a.say('Too many wrong tries. Try again in ' + waitLong(x.secs || 86400) + '.'); return }
+      a.clear(x.error === 'pin_wrong'); a.say(x.error === 'pin_wrong' ? 'Wrong PIN. ' + (x.left > 0 ? x.left + (x.left === 1 ? ' try' : ' tries') + ' left.' : 'No tries left today.') : ask)
+    }
+    var api = pinPad(b, ask, 6, function (code, a) {
+      a.say('Checking…')
+      numHash(regPhone, code).then(function (h) {
+        if (view !== 'regpin') return
+        regFinish(name, function (x) {
+          if (view !== 'regpin') return
+          if (x && /^pin_/.test(x.error || '')) say(a, x)
+          else if (x && x.error === 'not_verified') { alert('The code is too old. Please confirm the number again.'); register() }
+          else { a.clear(true); a.say(errText(x)) }
+        }, h)
+      })
+    })
+    if (r && r.error === 'pin_wait') say(api, r)
+    b.appendChild(el('p', 'cdf', 'Forgot it? The PIN ends by itself when the old phone did not open NooW for 7 days.'))
+  }
+  function regFinish(name, fail, pin) {
+    var a = {p_phone: regPhone, p_name: name}; if (pin) a.p_pin = pin
+    loadKeys().then(function (kp) { a.p_pubkey = kp.pub; return rpc('noow_chat_register', a) }, function () { return {error: 'no_keys'} }).then(function (r) {
+      if (r && /^pin_/.test(r.error || '') && !pin) { regPin(name, r); return }
       if (!r || !r.phone) { fail(r); return }
       me = {phone: r.phone, name: r.name, keyUp: true}; LS.set('noow-chat-me', JSON.stringify(me)); regPhone = null
       inbox()
@@ -2840,6 +2885,22 @@
         line({icon: 'lock', color: '#d2042d', title: 'PIN lock', control: toggle(pinOn, function (v) { if (v) newPin(function () { settingsView('security') }); else off() })}),
         line({icon: 'eye', color: '#2f6fde', title: 'Hide chats in the app switcher', control: toggle(c.cover, function (v) { savePrefs({cover: v}) })})], 'After 5 wrong tries the lock waits, longer every time. If you forget the PIN, the chat on this phone is cleared.')
       if (pinOn) { b.appendChild(el('div', 'cdt', 'Lock when I leave the app')); var sg = seg3([[0, 'Now'], [1, '1 min'], [5, '5 min'], [15, '15 min']], c.lockMin, function (v) { savePrefs({lockMin: v}) }); sg.style.cssText = 'margin:0 0 8px;background:#181b24;border-radius:14px'; b.appendChild(sg) }
+      var nb = el('div'); b.appendChild(nb)
+      var numCard = function (r) {
+        if (view !== 'settings:security') return
+        nb.replaceChildren()
+        if (r && r.error === 'server_missing') return
+        var on = !!(r && r.on), ok = !!(r && r.ok), tg = toggle(on, function (v, t) {
+          if (v) { numPin(function () { settingsView('security') }); return }
+          if (!confirm('Without this PIN, somebody who gets your SMS code can take your number. Switch it off?')) { t.setAttribute('aria-checked', 'true'); return }
+          rpc('noow_chat_regpin', {p_off: true}).then(function (x) { if (x && x.ok) numCard(x); else { t.setAttribute('aria-checked', 'true'); alert(errText(x)) } })
+        })
+        tg.disabled = !ok; tg.setAttribute('aria-label', 'PIN for my number')
+        card(nb, 'My number', [line({icon: 'key', color: '#8e44ad', title: 'PIN for my number', sub: r && r.error ? errText(r) : on ? 'On' : 'Off', control: tg}),
+          ok && r.tried ? line({icon: 'shield', color: '#d9601a', title: 'Somebody confirmed your number on another phone', sub: dayLabel(r.tried) + ', ' + hhmm(r.tried) + (on ? ' · stopped by the PIN' : '')}) : null],
+          'When your number is used on a new phone, the SMS code alone is not enough: this PIN is needed too.')
+      }
+      numCard(null); rpc('noow_chat_regpin').then(numCard)
       card(b, 'Calls', [line({icon: 'call', color: '#1f9d55', title: 'Hide my IP address', control: toggle(c.relay && HAS_TURN, function (v, t2) { if (!HAS_TURN) { t2.setAttribute('aria-checked', 'false'); alert('Not available now.'); return } savePrefs({relay: v}) })})], 'Calls go through a relay, so the other person can not see your IP address. The sound can be a little slower.')
       card(b, 'Encryption', [line({title: 'Messages and calls', value: 'End-to-end', tone: 'good'}), line({title: 'Photos and videos', value: 'End-to-end', tone: 'good'}), line({title: 'Changed security code', value: 'Warns and stops', tone: 'good'})], 'To check a friend, open the chat → ⋮ → Security code, and compare the numbers.')
       return
@@ -2907,13 +2968,13 @@
     }
     if (page === 'help') {
       view = 'settings:help'; b = page2('Help', back)
-      card(b, null, [line({title: 'Privacy and rules', go: function () { if (BUNDLED) window.open(SITE + '/privacy/', '_blank'); else location.href = '/privacy/' }}), line({title: 'Version', value: '308', go: function () { if (++techN >= 7) { techN = 0; tech = !tech; settingsView('help') } }}), callPlugin() && tech ? line({title: 'Call screen', sub: LS.get('noow-chat-real') ? 'Sound of the last call: ' + LS.get('noow-chat-real') : '', value: LS.get('noow-chat-voip') === 'on' ? 'Ready' : 'Not ready: ' + (LS.get('noow-chat-voip') || 'no token')}) : null])
+      card(b, null, [line({title: 'Privacy and rules', go: function () { if (BUNDLED) window.open(SITE + '/privacy/', '_blank'); else location.href = '/privacy/' }}), line({title: 'Version', value: '309', go: function () { if (++techN >= 7) { techN = 0; tech = !tech; settingsView('help') } }}), callPlugin() && tech ? line({title: 'Call screen', sub: LS.get('noow-chat-real') ? 'Sound of the last call: ' + LS.get('noow-chat-real') : '', value: LS.get('noow-chat-voip') === 'on' ? 'Ready' : 'Not ready: ' + (LS.get('noow-chat-voip') || 'no token')}) : null])
       var sd = lsJ('noow-chat-sound', null)
       if (sd && tech) card(b, 'Sound of the last call', [line({title: 'Outputs', sub: (sd.list || []).join(' | ') || 'none'}), line({title: 'Result', sub: sd.last || '-'})])
       if (tech && LS.get('noow-chat-clog')) {
         var rp = el('pre', 'cdf'); rp.style.cssText = 'white-space:pre-wrap;user-select:text;-webkit-user-select:text'; rp.textContent = LS.get('noow-chat-clog')
         var rh = line({title: 'Copy report', sub: 'Only steps and times of the last call: no names, no numbers', go: function () {
-          var t = 'NooW 308 | ' + rp.textContent
+          var t = 'NooW 309 | ' + rp.textContent
           navigator.clipboard.writeText(t).then(function () { rh.querySelector('small').textContent = 'Copied. Paste it in the chat with Claude.' }, function () { rh.querySelector('small').textContent = 'Hold the text below and copy it.' })
         }})
         card(b, 'Last call, step by step', [rh]); b.appendChild(rp)
@@ -3090,6 +3151,7 @@
   function miniCall(c, on) {        // write in the chat while you talk: the call becomes a small bar
     c.ui.root.classList.toggle('mini', on)
     c.ui.root.onclick = on ? function (e) { e.stopPropagation(); miniCall(c, false) } : null
+    if (c.native) nativeStage(c)
   }
   /* ---------- voice calls made by the iPhone app itself (NoowVoice): the page only shows them ----------
      The app has the sound, so ear and loudspeaker work like in a phone call, also with a locked phone. */
@@ -3106,10 +3168,15 @@
     } else if (c.uuid && c.uuid !== v.uuid) return
     c.uuid = v.uuid; if (v.id) { c.id = v.id; seenRings[v.id] = 1 }
     var where = v.state + ' ' + (v.outputs || []).join('+'); if (where !== c.lastT) { c.lastT = where; clog(where); LS.set('noow-chat-real', (v.outputs || []).join('+')) }
-    c.speaker = !!v.speaker; c.muted = !!v.muted; c.real = v.speaker ? 'speaker' : 'ear'; c.drawN()
+    c.speaker = !!v.speaker; c.muted = !!v.muted; c.real = v.speaker ? 'speaker' : 'ear'
+    var had = c.remCam; c.camOn = !!v.cam; c.remCam = !!v.remCam; c.drawN()
+    if (v.state !== 'ended') {
+      nativeStage(c)
+      if (had !== undefined && c.remCam !== had) { note(c, (c.name || c.phone) + (c.remCam ? ' turned the camera on' : ' turned the camera off')) }
+    }
     if (v.state === 'ended') { nativeEnd(c, v.reason); return }
     if (v.state === 'connected' && !c.startAt) {
-      c.startAt = v.startAt || Date.now()
+      c.startAt = v.startAt || Date.now(); c.noteUntil = 0
       var tick = function () { if (call !== c || Date.now() < (c.noteUntil || 0)) return; var s = Math.max(0, Math.floor((Date.now() - c.startAt) / 1000)); c.ui.st.textContent = '🔒 ' + Math.floor(s / 60) + ':' + ('0' + s % 60).slice(-2) }
       tick(); c.tick = setInterval(tick, 1000)
     } else if (!c.startAt) c.ui.st.textContent = {calling: 'Calling…', ringing: 'Ringing…', connecting: 'Connecting…'}[v.state] || ''
@@ -3120,12 +3187,41 @@
     c.spk = btnC('spk', '', 'Turn speaker on', function () { c.speaker = !c.speaker; c.real = c.speaker ? 'speaker' : 'ear'; c.drawN(); clog('Speaker button'); N.voiceSpeaker({on: c.speaker}).catch(function () {}) })
     var msg = btnC('msg', '', 'Write a message', function (e) { e.stopPropagation(); miniCall(c, true); if (view !== 'thread:' + c.phone) thread(c.phone, c.name, false, c.pub) })
     var at = Date.now(), end = btnC('end', 'end', 'End call', function () { if (Date.now() - at > 600) hangup('ended', true) })
-    c.drawN = function () { drawSpk(c); mic.setAttribute('aria-pressed', String(!!c.muted)); mic.innerHTML = ICO[c.muted ? 'micoff' : 'mic']; mic.setAttribute('aria-label', c.muted ? 'Unmute' : 'Mute') }
-    ;[[c.spk, 'Speaker'], [mic, 'Mute'], [msg, 'Message'], [end, 'End']].forEach(function (x) { c.ui.bar.appendChild(cell(x[0], x[1])) }); c.ui.bar.lastChild.style.gridColumn = '2'; c.drawN()
+    // camera during a voice call: the call and its sound go on
+    var busy = false, cam = btnC('cam', '', 'Turn camera on', function () {
+      if (busy) return
+      var on = !c.camOn
+      if (on && !c.startAt) { note(c, 'Wait until the call is connected'); return }
+      if (on && driving()) { note(c, 'No video while driving'); return }
+      busy = true; cam.disabled = true
+      N.voiceCamera({on: on}).then(function (r) {
+        if (call !== c || (r && r.ok)) return
+        note(c, {update: (c.name || 'The other phone') + ' needs the newest NooW for video', camera: 'Allow the camera: iPhone Settings → NooW → Camera', not_connected: 'Wait until the call is connected', camera_busy: 'The camera is not free'}[r && r.why] || 'The camera did not start')
+      }, function () { note(c, 'The camera did not start') }).then(function () { busy = false; cam.disabled = false; if (call === c) c.drawN() })
+    })
+    var flip = btnC('flip', '', 'Switch camera', function () { N.voiceFlip({}).catch(function () {}) })
+    c.drawN = function () { drawSpk(c)
+      cam.setAttribute('aria-pressed', String(!!c.camOn)); cam.setAttribute('aria-label', c.camOn ? 'Turn camera off' : 'Turn camera on'); flip.disabled = !c.camOn; mic.setAttribute('aria-pressed', String(!!c.muted)); mic.innerHTML = ICO[c.muted ? 'micoff' : 'mic']; mic.setAttribute('aria-label', c.muted ? 'Unmute' : 'Mute') }
+    ;[[c.spk, 'Speaker'], [cam, 'Video'], [mic, 'Mute'], [msg, 'Message'], [end, 'End'], [flip, 'Flip']].forEach(function (x) { c.ui.bar.appendChild(cell(x[0], x[1])) }); c.drawN()
   }
+  // The pictures are drawn by the app itself, over the page. The page leaves a free place between the name and the buttons and tells where it is.
+  function nativeStage(c) {
+    var N = voiceApp(); if (!N || !N.voiceStage) return
+    var on = call === c && !!(c.camOn || c.remCam) && !c.ui.root.classList.contains('mini')
+    c.ui.root.classList.toggle('pic', !!(c.camOn || c.remCam))
+    if (on && !c.ui.stage) { c.ui.stage = el('div', 'stage'); c.ui.root.insertBefore(c.ui.stage, c.ui.bar) }
+    var r = on ? c.ui.stage.getBoundingClientRect() : null, k = r ? [r.left, r.top, r.width, r.height].map(Math.round).join() : ''
+    if (k === (c.stageAt || '')) return
+    c.stageAt = k
+    N.voiceStage(r ? {show: true, x: r.left, y: r.top, w: r.width, h: r.height} : {show: false}).catch(function () {})
+  }
+  window.addEventListener('resize', function () { if (call && call.native) nativeStage(call) })
+  css.textContent += '#noow-call .stage{display:none}#noow-call.pic:not(.mini) .stage{display:block;flex:1;align-self:stretch;margin:12px 12px 14px;min-height:80px;border-radius:22px;background:#0d0d10}' +
+    '#noow-call.pic:not(.mini) .big{display:none}#noow-call.pic:not(.mini) .top{margin-top:calc(env(safe-area-inset-top) + 10px)}#noow-call.pic:not(.mini) .top b{font-size:20px}#noow-call.pic:not(.mini) .top span{font-size:14px;margin-top:2px}' +
+    '#noow-call.pic:not(.mini) .bar{padding:14px 12px 12px;gap:12px 8px}#noow-call.pic:not(.mini) .bar .cx button{width:56px;height:56px}#noow-call.pic:not(.mini) .cx{gap:5px}#noow-call.pic:not(.mini) .cx span{font-size:12px}'
   function nativeEnd(c, why) {
     if (call !== c) return
-    miniCall(c, false); call = null; clearInterval(c.tick); clog('ended: ' + why); logCall(c)
+    c.camOn = c.remCam = false; miniCall(c, false); call = null; clearInterval(c.tick); clog('ended: ' + why); logCall(c)
     if (c.role === 'out' && !c.startAt && c.id && ['rejected', 'busy'].indexOf(why) < 0) missedNote(c)
     var T = {me: c.startAt ? 'Call ended' : c.role === 'out' ? 'Cancelled' : 'Call ended', rejected: 'Declined', busy: 'Busy', missed: 'No answer', network: 'Could not connect: the network blocks the call', lost: 'Connection lost', offline: 'No connection. Try again.', over: 'Call is over', key: ERR.bad_key, microphone: 'Allow the microphone: iPhone Settings → NooW → Microphone'}
     c.ui.st.textContent = T[why] || ERR[why] || (why === 'failed' ? 'The call did not start. Try again.' : 'Call ended'); c.ui.bar.replaceChildren()

@@ -501,19 +501,22 @@ workflows:
         import UIKit
         import AVFoundation
         import CallKit
+        import CoreMedia
         import CryptoKit
+        import WebKit
+        import Capacitor
         import WebRTC
 
         /* A voice call of NooW Chat made by the iPhone itself, not by the web page.
            The app owns the sound, so ear / loudspeaker / Bluetooth work like in a normal phone call, the call works with a locked
            phone, and after "Accept" the sound starts at once. The encryption is the same as in the page: the server only carries
            text that it can not read. Everything here runs on the main thread. */
-        final class NoowVoice: NSObject, RTCPeerConnectionDelegate {
+        final class NoowVoice: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDelegate {
             static let shared = NoowVoice()
 
             private static let factory: RTCPeerConnectionFactory = {
                 RTCInitializeSSL()
-                return RTCPeerConnectionFactory()
+                return RTCPeerConnectionFactory(encoderFactory: RTCDefaultVideoEncoderFactory(), decoderFactory: RTCDefaultVideoDecoderFactory())
             }()
 
             final class Call {
@@ -540,6 +543,16 @@ workflows:
                 var muted = false
                 var speaker = false
                 var over = false
+                // camera during the call: the place for a picture is agreed at the start, so switching it on needs no new connection
+                var videoT: RTCRtpTransceiver?
+                var dc: RTCDataChannel?
+                var peerHi = false            // the other phone understands the camera
+                var camOn = false
+                var camPaused = false         // app in the background: iOS stops the camera
+                var remoteCam = false
+                var front = true
+                var capturer: RTCCameraVideoCapturer?
+                var localVideo: RTCVideoTrack?
                 init(uuid: UUID, id: String, out: Bool) { self.uuid = uuid; self.id = id; self.out = out }
             }
 
@@ -552,6 +565,8 @@ workflows:
             private override init() {
                 super.init()
                 NotificationCenter.default.addObserver(self, selector: #selector(routeChanged), name: AVAudioSession.routeChangeNotification, object: nil)
+                NotificationCenter.default.addObserver(self, selector: #selector(wentAway), name: UIApplication.didEnterBackgroundNotification, object: nil)
+                NotificationCenter.default.addObserver(self, selector: #selector(cameBack), name: UIApplication.didBecomeActiveNotification, object: nil)
             }
 
             /// The page gave this phone's key, so the app can make and take voice calls without it.
@@ -625,6 +640,18 @@ workflows:
                 _ = pc.add(track, streamIds: ["noow"])
                 c.pc = pc
                 c.track = track
+                if c.out {
+                    let start = RTCRtpTransceiverInit()
+                    start.direction = .sendRecv
+                    start.streamIds = ["noow"]
+                    c.videoT = pc.addTransceiver(of: .video, init: start)
+                }
+                // the small private channel inside the encrypted call, the same as in the page: "camera on", "camera off"
+                let small = RTCDataChannelConfiguration()
+                small.isNegotiated = true
+                small.channelId = 1
+                c.dc = pc.dataChannel(forLabel: "noow", configuration: small)
+                c.dc?.delegate = self
                 return true
             }
 
@@ -724,6 +751,7 @@ workflows:
                         guard let self = self, self.call === c else { return }
                         if error != nil { if c.accepted { self.finish(c, "failed", tell: true) }; return }
                         c.remoteSet = true
+                        self.takeVideoPlace(c)
                         pc.answer(for: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)) { [weak self] answer, _ in
                             DispatchQueue.main.async {
                                 guard let self = self, self.call === c else { return }
@@ -853,6 +881,7 @@ workflows:
                 guard let c = call, c.uuid == uuid, !c.accepted else { return }
                 c.over = true
                 call = nil
+                c.dc?.delegate = nil
                 c.pc?.close()
             }
 
@@ -863,6 +892,10 @@ workflows:
                 quiet()
                 if tell, !c.id.isEmpty { center.rpc("noow_chat_call_end", ["p_call": c.id, "p_state": "ended"]) { _ in } }
                 c.track?.isEnabled = false
+                c.capturer?.stopCapture()
+                c.capturer = nil
+                stage?.clear()
+                c.dc?.delegate = nil
                 c.pc?.close()
                 if callKit {
                     let why: CXCallEndedReason = reason == "missed" ? .unanswered : ["failed", "network", "lost", "offline"].contains(reason) ? .failed : .remoteEnded
@@ -896,7 +929,7 @@ workflows:
             // Not with the loudspeaker, headphones or a car.
             private func screenAtEar() {
                 var dark = false
-                if let c = call, c.accepted, !c.over, !c.speaker {
+                if let c = call, c.accepted, !c.over, !c.speaker, !c.camOn, !c.remoteCam {
                     dark = !AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType != .builtInReceiver && $0.portType != .builtInSpeaker }
                 }
                 if UIDevice.current.isProximityMonitoringEnabled != dark { UIDevice.current.isProximityMonitoringEnabled = dark }
@@ -971,6 +1004,7 @@ workflows:
                 let state = c.over ? "ended" : c.connectedAt != nil ? "connected" : c.out && !c.remoteSet ? (c.id.isEmpty ? "calling" : "ringing") : "connecting"
                 return ["id": c.id, "uuid": c.uuid.uuidString.lowercased(), "phone": c.phone, "name": c.name, "out": c.out, "state": state, "reason": reason, "muted": c.muted, "speaker": c.speaker,
                         "startAt": (c.connectedAt?.timeIntervalSince1970 ?? 0) * 1000,
+                        "cam": c.camOn, "remCam": c.remoteCam, "front": c.front, "camReady": c.peerHi && c.videoT != nil,
                         "outputs": AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portType.rawValue }]
             }
 
@@ -983,6 +1017,161 @@ workflows:
                 if !c.accepted { return }
                 screenAtEar()
                 center.plugin?.send("voice", info(c, reason))
+            }
+
+            // MARK: camera during the call
+
+            private var stage: NoowStage?         // made only when a picture is really shown
+
+            /// The caller already made a place for the picture; use it in both directions.
+            private func takeVideoPlace(_ c: Call) {
+                guard c.videoT == nil, let t = c.pc?.transceivers.first(where: { $0.mediaType == .video }) else { return }
+                var error: NSError?
+                t.setDirection(.sendRecv, error: &error)
+                c.videoT = t
+            }
+
+            private func say(_ c: Call, _ o: [String: Any]) {
+                guard let dc = c.dc, dc.readyState == .open, let d = try? JSONSerialization.data(withJSONObject: o) else { return }
+                dc.sendData(RTCDataBuffer(data: d, isBinary: false))
+            }
+
+            func setCamera(_ on: Bool, _ done: @escaping (String) -> Void) {
+                guard let c = call, c.connectedAt != nil else { done("not_connected"); return }
+                if !on { stopCamera(c); say(c, ["cam": false]); show(c); done(""); return }
+                guard c.peerHi, c.videoT != nil else { done("update"); return }
+                AVCaptureDevice.requestAccess(for: .video) { [weak self] ok in
+                    DispatchQueue.main.async {
+                        guard let self = self, self.call === c, !c.over else { done("over"); return }
+                        if !ok { done("camera"); return }
+                        if !c.camOn {
+                            guard self.startCamera(c) else { done("camera_busy"); return }
+                            self.say(c, ["cam": true])
+                        }
+                        self.show(c)
+                        done("")
+                    }
+                }
+            }
+
+            private func startCamera(_ c: Call) -> Bool {
+                let source = NoowVoice.factory.videoSource()
+                let capturer = RTCCameraVideoCapturer(delegate: source)
+                guard run(capturer, front: c.front) else { return false }
+                let track = NoowVoice.factory.videoTrack(with: source, trackId: "noow-camera")
+                c.capturer = capturer
+                c.localVideo = track
+                c.videoT?.sender.track = track
+                c.camOn = true
+                return true
+            }
+
+            // about 640 x 480, 24 pictures a second: sharp enough on a phone, and it also works on 4G
+            private func run(_ capturer: RTCCameraVideoCapturer, front: Bool) -> Bool {
+                let all = RTCCameraVideoCapturer.captureDevices()
+                guard let device = all.first(where: { $0.position == (front ? .front : .back) }) ?? all.first else { return false }
+                let sized = RTCCameraVideoCapturer.supportedFormats(for: device).map { f -> (AVCaptureDevice.Format, Int) in
+                    let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+                    return (f, abs(Int(d.width) - 640) + abs(Int(d.height) - 480))
+                }
+                guard let best = sized.min(by: { $0.1 < $1.1 })?.0 else { return false }
+                let most = best.videoSupportedFrameRateRanges.map { $0.maxFrameRate }.max() ?? 24
+                capturer.startCapture(with: device, format: best, fps: Int(min(24, most)))
+                return true
+            }
+
+            private func stopCamera(_ c: Call) {
+                c.camOn = false
+                c.camPaused = false
+                c.capturer?.stopCapture()
+                c.capturer = nil
+                stage?.setLocal(nil, mirror: false)
+                c.videoT?.sender.track = nil
+                c.localVideo = nil
+            }
+
+            func flipCamera() {
+                guard let c = call, c.camOn, let capturer = c.capturer else { return }
+                c.front.toggle()
+                let front = c.front
+                capturer.stopCapture { [weak self] in
+                    DispatchQueue.main.async {
+                        guard let self = self, self.call === c, c.camOn, c.capturer === capturer else { return }
+                        _ = self.run(capturer, front: front)
+                        self.show(c)
+                    }
+                }
+            }
+
+            @objc private func wentAway() {
+                stage?.hide(true)
+                guard let c = call, c.camOn, !c.camPaused else { return }
+                c.camPaused = true
+                c.capturer?.stopCapture()
+                say(c, ["cam": false])
+            }
+
+            @objc private func cameBack() {
+                stage?.hide(false)
+                guard let c = call, c.camOn, c.camPaused, let capturer = c.capturer else { return }
+                c.camPaused = false
+                _ = run(capturer, front: c.front)
+                say(c, ["cam": true])
+            }
+
+            /// The page says where the picture goes (between the name and the buttons), or that there is no room (the call is a small bar).
+            func placeStage(_ frame: CGRect?) {
+                guard let c = call, !c.over, let f = frame, let web = center.plugin?.bridge?.webView else { stage?.clear(); return }
+                let s = stage ?? NoowStage()
+                stage = s
+                s.put(on: web, frame: f)
+                show(c, quiet: true)
+            }
+
+            private func show(_ c: Call, quiet: Bool = false) {
+                stage?.setRemote(c.remoteCam ? c.videoT?.receiver.track as? RTCVideoTrack : nil)
+                stage?.setLocal(c.camOn ? c.localVideo : nil, mirror: c.front)
+                if !quiet { tellPage(c) }
+            }
+
+            func dataChannelDidChangeState(_ dataChannel: RTCDataChannel) {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, let c = self.call, c.dc === dataChannel, dataChannel.readyState == .open else { return }
+                    self.say(c, ["hi": 2, "cam": c.camOn && !c.camPaused])
+                }
+            }
+
+            func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
+                let data = buffer.data
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, let c = self.call, c.dc === dataChannel, data.count < 200_000,
+                          let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+                    if o["hi"] != nil { c.peerHi = true }
+                    if let on = o["cam"] as? Bool { c.remoteCam = on }
+                    if let d = o["sdp"] as? [String: Any], (d["type"] as? String) == "offer", let sdp = d["sdp"] as? String { self.again(c, sdp) }
+                    self.show(c)
+                }
+            }
+
+            // a phone that calls through the web page makes a new offer when it switches its camera on
+            private func again(_ c: Call, _ sdp: String) {
+                guard let pc = c.pc else { return }
+                pc.setRemoteDescription(RTCSessionDescription(type: .offer, sdp: sdp)) { [weak self] error in
+                    DispatchQueue.main.async {
+                        guard let self = self, self.call === c, error == nil else { return }
+                        self.takeVideoPlace(c)
+                        pc.answer(for: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)) { [weak self] answer, _ in
+                            guard let answer = answer else { return }
+                            pc.setLocalDescription(answer) { [weak self] error in
+                                DispatchQueue.main.async {
+                                    guard let self = self, self.call === c, error == nil else { return }
+                                    self.say(c, ["sdp": ["type": "answer", "sdp": answer.sdp]])
+                                    self.show(c)
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // MARK: WebRTC tells (on its own thread)
@@ -1028,6 +1217,82 @@ workflows:
             func peerConnection(_ peerConnection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {}
             func peerConnection(_ peerConnection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {}
         }
+
+        /* The two pictures of a call with camera. They lie over the page, exactly in the room that the page leaves free, and take no touches. */
+        final class NoowStage {
+            private let box = UIView()
+            private let remoteView = RTCMTLVideoView()
+            private let localView = RTCMTLVideoView()
+            private var remote: RTCVideoTrack?
+            private var local: RTCVideoTrack?
+
+            init() {
+                box.isUserInteractionEnabled = false
+                box.clipsToBounds = true
+                box.layer.cornerRadius = 22
+                box.backgroundColor = UIColor(white: 0.05, alpha: 1)
+                remoteView.videoContentMode = .scaleAspectFill
+                localView.videoContentMode = .scaleAspectFill
+                localView.clipsToBounds = true
+                localView.layer.cornerRadius = 14
+                localView.layer.borderWidth = 1.5
+                localView.layer.borderColor = UIColor(white: 1, alpha: 0.35).cgColor
+                remoteView.isHidden = true
+                localView.isHidden = true
+                box.addSubview(remoteView)
+                box.addSubview(localView)
+            }
+
+            func put(on web: UIView, frame: CGRect) {
+                if box.superview !== web { web.addSubview(box) }
+                web.bringSubviewToFront(box)
+                box.frame = frame
+                layout()
+            }
+
+            // alone the own picture is large; as soon as the other person's picture comes, it moves into the corner
+            private func layout() {
+                let all = box.bounds
+                remoteView.frame = all
+                let turn = localView.transform
+                localView.transform = .identity
+                if remote == nil { localView.frame = all } else {
+                    let w = min(116, all.width * 0.3), h = w * 4 / 3
+                    localView.frame = CGRect(x: all.width - w - 12, y: 12, width: w, height: h)
+                }
+                localView.layer.cornerRadius = remote == nil ? 22 : 14
+                localView.transform = turn
+            }
+
+            func setRemote(_ track: RTCVideoTrack?) {
+                if remote !== track {
+                    remote?.remove(remoteView)
+                    remote = track
+                    track?.add(remoteView)
+                }
+                remoteView.isHidden = track == nil
+                layout()
+            }
+
+            func setLocal(_ track: RTCVideoTrack?, mirror: Bool) {
+                if local !== track {
+                    local?.remove(localView)
+                    local = track
+                    track?.add(localView)
+                }
+                localView.isHidden = track == nil
+                localView.transform = mirror ? CGAffineTransform(scaleX: -1, y: 1) : .identity
+                layout()
+            }
+
+            func hide(_ on: Bool) { box.isHidden = on }
+
+            func clear() {
+                setRemote(nil)
+                setLocal(nil, mirror: false)
+                box.removeFromSuperview()
+            }
+        }
         NOOWFILE
         cat > noow-call/ios/Sources/NoowCallPlugin/NoowCallPlugin.swift <<'NOOWFILE'
         import Foundation
@@ -1048,7 +1313,10 @@ workflows:
                 CAPPluginMethod(name: "voiceCall", returnType: CAPPluginReturnPromise),
                 CAPPluginMethod(name: "voiceEnd", returnType: CAPPluginReturnPromise),
                 CAPPluginMethod(name: "voiceMute", returnType: CAPPluginReturnPromise),
-                CAPPluginMethod(name: "voiceSpeaker", returnType: CAPPluginReturnPromise)
+                CAPPluginMethod(name: "voiceSpeaker", returnType: CAPPluginReturnPromise),
+                CAPPluginMethod(name: "voiceCamera", returnType: CAPPluginReturnPromise),
+                CAPPluginMethod(name: "voiceFlip", returnType: CAPPluginReturnPromise),
+                CAPPluginMethod(name: "voiceStage", returnType: CAPPluginReturnPromise)
             ]
 
             override public func load() {
@@ -1128,6 +1396,24 @@ workflows:
             @objc func voiceSpeaker(_ call: CAPPluginCall) {
                 let on = call.getBool("on") ?? false
                 DispatchQueue.main.async { NoowVoice.shared.setSpeaker(on); call.resolve() }
+            }
+
+            @objc func voiceCamera(_ call: CAPPluginCall) {
+                let on = call.getBool("on") ?? false
+                DispatchQueue.main.async { NoowVoice.shared.setCamera(on) { why in call.resolve(["ok": why.isEmpty, "why": why]) } }
+            }
+
+            @objc func voiceFlip(_ call: CAPPluginCall) {
+                DispatchQueue.main.async { NoowVoice.shared.flipCamera(); call.resolve() }
+            }
+
+            @objc func voiceStage(_ call: CAPPluginCall) {
+                let x = call.getDouble("x") ?? 0, y = call.getDouble("y") ?? 0, w = call.getDouble("w") ?? 0, h = call.getDouble("h") ?? 0
+                let on = call.getBool("show") ?? false
+                DispatchQueue.main.async {
+                    NoowVoice.shared.placeStage(on && w > 40 && h > 40 ? CGRect(x: x, y: y, width: w, height: h) : nil)
+                    call.resolve()
+                }
             }
 
             // signed out: this phone must not ring any more
