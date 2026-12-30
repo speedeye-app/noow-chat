@@ -483,10 +483,16 @@
   function callSession(on) { try { if (navigator.audioSession) navigator.audioSession.type = on ? 'play-and-record' : 'auto' } catch (e) {} }
   function audioAuto() { try { if (navigator.audioSession && navigator.audioSession.type === 'playback') navigator.audioSession.type = 'auto' } catch (e) {} }
   function ringPeriod() { var r = RINGS[prefs().ring] || RINGS.classic; return r.p }
+  // a sample in Settings: played by the app itself. A sound of the page appears on the iPhone as a music player called "localhost".
+  function hearTone(kind, k) {
+    var N = callPlugin(), name = k === 'iphone' ? '' : 'noow-' + kind + '-' + k
+    if (N && N.hearTone) { N.hearTone({name: name}).then(function (r) { if (name && !(r && r.ok)) beep(kind, k) }, function () { if (name) beep(kind, k) }); return }
+    if (name) beep(kind, k)
+  }
   function beep(kind, preview) {
     if (call && call.native) return
     // ring also when the phone is on silent (iOS 17+). Never switch to 'ambient': in the radar app that would mute the radar alerts
-    try { if (navigator.audioSession && kind === 'ring') navigator.audioSession.type = 'playback' } catch (e) {}
+    try { if (navigator.audioSession && kind === 'ring' && !preview) navigator.audioSession.type = 'playback' } catch (e) {}
     try { if (actx && actx.state === 'suspended') actx.resume() } catch (e) {}
     var c = prefs()
     if (c.vib && !preview) { try { navigator.vibrate && navigator.vibrate(kind === 'ring' ? [400, 200, 400] : 90) } catch (e) {} }
@@ -1794,6 +1800,7 @@
         au.onplay = function () { pl.textContent = '❚❚' }; au.onpause = au.onended = function () { pl.textContent = '▶' }
         au.ontimeupdate = function () { var p = au.duration ? au.currentTime / au.duration : 0, n = Math.round(p * 26);
           [].forEach.call(bars.children, function (b, k) { b.className = k < n ? 'on' : '' }); tm.textContent = dur(au.currentTime || 0) }
+        try { navigator.mediaSession.metadata = new MediaMetadata({title: 'Voice message', artist: 'NooW'}) } catch (e2) {}
         au.play().catch(function () { pl.textContent = '▶' })
       }, function () { pl.textContent = '⚠️' })
     }
@@ -2952,7 +2959,7 @@
         b.appendChild(el('div', 'cdt', title)); var w = el('div', 'cd tones'); w.style.padding = '0 14px'; b.appendChild(w)
         ;['iphone'].concat(Object.keys(list)).forEach(function (k) {
           var bt = el('button', null, k === 'iphone' ? (kind === 'ring' ? 'iPhone ringtone' : 'iPhone sound') : list[k].n); bt.type = 'button'; bt.style.minHeight = '46px'; bt.setAttribute('aria-pressed', String(k === cur))
-          bt.onclick = function () { unlockAudio(); w.querySelectorAll('button').forEach(function (x) { x.setAttribute('aria-pressed', String(x === bt)) }); var pt = {}; pt[keyName] = k; pt[kind === 'ring' ? 'rset' : 'tset'] = true; savePrefs(pt); soundsToPhone(); if (k !== 'iphone') beep(kind, k) }
+          bt.onclick = function () { w.querySelectorAll('button').forEach(function (x) { x.setAttribute('aria-pressed', String(x === bt)) }); var pt = {}; pt[keyName] = k; pt[kind === 'ring' ? 'rset' : 'tset'] = true; savePrefs(pt); soundsToPhone(); hearTone(kind, k) }
           w.appendChild(bt)
         }); w.lastChild.style.borderBottom = '0'
       }
@@ -2968,13 +2975,13 @@
     }
     if (page === 'help') {
       view = 'settings:help'; b = page2('Help', back)
-      card(b, null, [line({title: 'Privacy and rules', go: function () { if (BUNDLED) window.open(SITE + '/privacy/', '_blank'); else location.href = '/privacy/' }}), line({title: 'Version', value: '309', go: function () { if (++techN >= 7) { techN = 0; tech = !tech; settingsView('help') } }}), callPlugin() && tech ? line({title: 'Call screen', sub: LS.get('noow-chat-real') ? 'Sound of the last call: ' + LS.get('noow-chat-real') : '', value: LS.get('noow-chat-voip') === 'on' ? 'Ready' : 'Not ready: ' + (LS.get('noow-chat-voip') || 'no token')}) : null])
+      card(b, null, [line({title: 'Privacy and rules', go: function () { if (BUNDLED) window.open(SITE + '/privacy/', '_blank'); else location.href = '/privacy/' }}), line({title: 'Version', value: '310', go: function () { if (++techN >= 7) { techN = 0; tech = !tech; settingsView('help') } }}), callPlugin() && tech ? line({title: 'Call screen', sub: LS.get('noow-chat-real') ? 'Sound of the last call: ' + LS.get('noow-chat-real') : '', value: LS.get('noow-chat-voip') === 'on' ? 'Ready' : 'Not ready: ' + (LS.get('noow-chat-voip') || 'no token')}) : null])
       var sd = lsJ('noow-chat-sound', null)
       if (sd && tech) card(b, 'Sound of the last call', [line({title: 'Outputs', sub: (sd.list || []).join(' | ') || 'none'}), line({title: 'Result', sub: sd.last || '-'})])
       if (tech && LS.get('noow-chat-clog')) {
         var rp = el('pre', 'cdf'); rp.style.cssText = 'white-space:pre-wrap;user-select:text;-webkit-user-select:text'; rp.textContent = LS.get('noow-chat-clog')
         var rh = line({title: 'Copy report', sub: 'Only steps and times of the last call: no names, no numbers', go: function () {
-          var t = 'NooW 309 | ' + rp.textContent
+          var t = 'NooW 310 | ' + rp.textContent
           navigator.clipboard.writeText(t).then(function () { rh.querySelector('small').textContent = 'Copied. Paste it in the chat with Claude.' }, function () { rh.querySelector('small').textContent = 'Hold the text below and copy it.' })
         }})
         card(b, 'Last call, step by step', [rh]); b.appendChild(rp)
