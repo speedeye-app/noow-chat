@@ -1296,6 +1296,7 @@ workflows:
         NOOWFILE
         cat > noow-call/ios/Sources/NoowCallPlugin/NoowCallPlugin.swift <<'NOOWFILE'
         import Foundation
+        import UIKit
         import AVFoundation
         import Capacitor
 
@@ -1317,7 +1318,12 @@ workflows:
                 CAPPluginMethod(name: "voiceCamera", returnType: CAPPluginReturnPromise),
                 CAPPluginMethod(name: "voiceFlip", returnType: CAPPluginReturnPromise),
                 CAPPluginMethod(name: "voiceStage", returnType: CAPPluginReturnPromise),
-                CAPPluginMethod(name: "hearTone", returnType: CAPPluginReturnPromise)
+                CAPPluginMethod(name: "hearTone", returnType: CAPPluginReturnPromise),
+                CAPPluginMethod(name: "filePut", returnType: CAPPluginReturnPromise),
+                CAPPluginMethod(name: "fileGet", returnType: CAPPluginReturnPromise),
+                CAPPluginMethod(name: "fileDel", returnType: CAPPluginReturnPromise),
+                CAPPluginMethod(name: "fileList", returnType: CAPPluginReturnPromise),
+                CAPPluginMethod(name: "fileShare", returnType: CAPPluginReturnPromise)
             ]
 
             override public func load() {
@@ -1414,6 +1420,79 @@ workflows:
                 DispatchQueue.main.async {
                     NoowVoice.shared.placeStage(on && w > 40 && h > 40 ? CGRect(x: x, y: y, width: w, height: h) : nil)
                     call.resolve()
+                }
+            }
+
+            // MARK: the history of the chats: files of this app only, not in iCloud. What comes in here is already encrypted by the page.
+
+            private let fileQueue = DispatchQueue(label: "noow.files", qos: .userInitiated)
+
+            private func fileFolder() throws -> URL {
+                let base = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+                var folder = base.appendingPathComponent("noow-history", isDirectory: true)
+                if !FileManager.default.fileExists(atPath: folder.path) {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+                    var v = URLResourceValues()
+                    v.isExcludedFromBackup = true
+                    try folder.setResourceValues(v)
+                }
+                return folder
+            }
+
+            private func goodName(_ name: String) -> Bool { return name.range(of: "^[a-z0-9-]{1,90}$", options: .regularExpression) != nil }
+
+            @objc func filePut(_ call: CAPPluginCall) {
+                let name = call.getString("name") ?? "", text = call.getString("data") ?? ""
+                guard goodName(name), !text.isEmpty else { call.resolve(["ok": false]); return }
+                fileQueue.async {
+                    do {
+                        let url = try self.fileFolder().appendingPathComponent(name)
+                        try Data(text.utf8).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                        call.resolve(["ok": true])
+                    } catch { call.resolve(["ok": false]) }
+                }
+            }
+
+            // "no file" is an answer; a file that can not be read is an error, so nothing is ever taken for empty by mistake
+            @objc func fileGet(_ call: CAPPluginCall) {
+                let name = call.getString("name") ?? ""
+                guard goodName(name) else { call.reject("name"); return }
+                fileQueue.async {
+                    do {
+                        let url = try self.fileFolder().appendingPathComponent(name)
+                        if !FileManager.default.fileExists(atPath: url.path) { call.resolve(["data": ""]); return }
+                        call.resolve(["data": String(decoding: try Data(contentsOf: url), as: UTF8.self)])
+                    } catch { call.reject("read") }
+                }
+            }
+
+            @objc func fileDel(_ call: CAPPluginCall) {
+                let names = (call.getArray("names") ?? []).compactMap { $0 as? String }.filter { goodName($0) }
+                fileQueue.async {
+                    if let folder = try? self.fileFolder() { for n in names { try? FileManager.default.removeItem(at: folder.appendingPathComponent(n)) } }
+                    call.resolve(["ok": true])
+                }
+            }
+
+            @objc func fileList(_ call: CAPPluginCall) {
+                fileQueue.async {
+                    do { call.resolve(["names": try FileManager.default.contentsOfDirectory(atPath: try self.fileFolder().path)]) } catch { call.reject("list") }
+                }
+            }
+
+            // the backup file: the person chooses where it goes (Files, iCloud Drive, AirDrop)
+            @objc func fileShare(_ call: CAPPluginCall) {
+                let name = call.getString("name") ?? "", text = call.getString("data") ?? ""
+                guard name.range(of: "^[A-Za-z0-9.-]{1,60}$", options: .regularExpression) != nil, !text.isEmpty else { call.reject("name"); return }
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+                do { try Data(text.utf8).write(to: url, options: .atomic) } catch { call.reject("write"); return }
+                DispatchQueue.main.async {
+                    guard let top = self.bridge?.viewController else { call.reject("view"); return }
+                    let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+                    sheet.popoverPresentationController?.sourceView = top.view
+                    sheet.completionWithItemsHandler = { _, _, _, _ in try? FileManager.default.removeItem(at: url) }
+                    top.present(sheet, animated: true)
+                    call.resolve(["ok": true])
                 }
             }
 
