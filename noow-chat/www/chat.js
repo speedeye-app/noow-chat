@@ -15,7 +15,7 @@
   var BUNDLED = !!window.NOOW_BUNDLED, SITE = BUNDLED ? 'https://noow-chat.netlify.app' : location.origin
   // In the app these stay only in the iPhone Keychain (and in memory while it runs). They are in the page's storage
   // only until the Keychain has confirmed that it has them, so an account can never get lost in between.
-  var SAFE = {'noow-chat-key': 1, 'noow-chat-secret': 1, 'noow-chat-pin': 1, 'noow-chat-spin': 1}, vault = {}
+  var SAFE = {'noow-chat-key': 1, 'noow-chat-secret': 1, 'noow-chat-pin': 1, 'noow-chat-spin': 1, 'noow-chat-hkey': 1}, vault = {}
   var LS = {
     get: function (k) { if (BUNDLED && SAFE[k] && vault[k] != null) return vault[k]; try { return localStorage.getItem(k) } catch (e) { return null } },
     set: function (k, v) { if (BUNDLED && SAFE[k]) vault[k] = String(v); try { localStorage.setItem(k, v) } catch (e) {} },
@@ -199,12 +199,12 @@
   function codeId(code, phone) { return subtle.digest('SHA-256', te.encode('noow-link:' + phone + ':' + code)).then(hex) }
 
   /* ---------- account kept in the iPhone Keychain (stays after the app is deleted and installed again: no new SMS) ---------- */
-  var KC = 'noow-chat-account', kcLast = ''
+  var KC = 'noow-chat-account', kcLast = '', hkSaved = ''      // hkSaved: the history key that is surely in the Keychain
   function kcPlugin() { try { return isNative() && window.Capacitor.Plugins && window.Capacitor.Plugins.SecureStorage || null } catch (e) { return null } }
   function kcSave() {
     var P = kcPlugin(), k = LS.get('noow-chat-key'); if (!P || !me || !k || !kcReady) return
     kcMoveSave(P)
-    var d = JSON.stringify({v: 1, device: device, secret: secret, key: k, me: LS.get('noow-chat-me'), pin: LS.get('noow-chat-pin') || '', spin: LS.get('noow-chat-spin') || '', hid: LS.get('noow-chat-secretchats') || '', peers: LS.get('noow-chat-peers') || '', clr: LS.get('noow-chat-cleared') || ''})
+    var d = JSON.stringify({v: 1, device: device, secret: secret, key: k, me: LS.get('noow-chat-me'), pin: LS.get('noow-chat-pin') || '', spin: LS.get('noow-chat-spin') || '', hid: LS.get('noow-chat-secretchats') || '', peers: LS.get('noow-chat-peers') || '', clr: LS.get('noow-chat-cleared') || '', hk: LS.get('noow-chat-hkey') || ''})
     if (d === kcLast) return
     var had = {}; for (var n in SAFE) had[n] = LS.get(n)
     P.internalSetItem({prefixedKey: KC, data: d, sync: false, access: 3}).then(function () {      // this phone only, never iCloud
@@ -212,6 +212,7 @@
       if (!BUNDLED) return
       return P.internalGetItem({prefixedKey: KC, sync: false}).then(function (r) {      // really there? only then out of the page's storage
         if (!r || r.data !== d) { kcLast = ''; return }
+        hkSaved = had['noow-chat-hkey'] || ''
         for (var n in had) { if (had[n] != null && vault[n] === had[n]) try { if (localStorage.getItem(n) === had[n]) localStorage.removeItem(n) } catch (e) {} }
       })
     }).catch(function () {})
@@ -251,11 +252,12 @@
         var late = new Promise(function (y, bad) { setTimeout(function () { bad(Error('slow')) }, 4000) })
         Promise.race([late, P.internalGetItem({prefixedKey: KC, sync: false})]).then(function (r) {
           var d = JSON.parse((r && r.data) || 'null'), mine = local()
+          if (d && d.hk) { hkSaved = d.hk; if (!LS.get('noow-chat-hkey')) vault['noow-chat-hkey'] = d.hk }
           if (mine) { me = mine; for (var n in SAFE) { var v = LS.get(n); if (v != null) vault[n] = v } }      // the Keychain had not confirmed the last change yet: the page's copy is newer
           else if (d && d.device && d.secret && d.key && d.me) {
             var acc = JSON.parse(d.me), old = null; try { old = JSON.parse(LS.get('noow-chat-me') || 'null') } catch (e) {}
             device = d.device; secret = d.secret
-            vault = {'noow-chat-key': d.key, 'noow-chat-secret': d.secret}
+            vault = {'noow-chat-key': d.key, 'noow-chat-secret': d.secret}; if (d.hk) vault['noow-chat-hkey'] = d.hk
             if (d.pin) vault['noow-chat-pin'] = d.pin; if (d.spin) vault['noow-chat-spin'] = d.spin
             if (old && old.phone === acc.phone) acc = old; else LS.set('noow-chat-me', d.me)
             ;[['noow-chat-secretchats', d.hid], ['noow-chat-peers', d.peers], ['noow-chat-cleared', d.clr]].forEach(function (x) { if (x[1] && LS.get(x[0]) == null) LS.set(x[0], x[1]) })
@@ -286,6 +288,206 @@
       keyPair = null; aesCache = {}; me = JSON.parse(d.me)
     })]).catch(function () {})
   }
+
+  /* ---------- the history lives on this phone ----------
+     Server = postman: as soon as both phones have stored a message or a photo, it leaves the server.
+     Here everything is kept in files of the app, each one encrypted (AES-GCM) with a key that only this iPhone's Keychain has.
+     The server is told "stored" only after the file is really written and the key is really in the Keychain. */
+  var hist = (function () {
+    var H = {}, keyP = null, keyFor = '', idx = null, busy = {}, running = null, again = false, asked = 0
+    function files() { var N = callPlugin(); return BUNDLED && N && N.filePut ? N : null }
+    function on() { var k = LS.get('noow-chat-hkey'); return !!(me && kcReady && files() && k && k === hkSaved) }
+    function start() { if (BUNDLED && me && kcReady && files() && kcPlugin() && !LS.get('noow-chat-hkey')) { LS.set('noow-chat-hkey', b64(crypto.getRandomValues(new Uint8Array(32)))); kcSave() } }
+    function key() {
+      var k = LS.get('noow-chat-hkey'); if (keyP && keyFor === k) return keyP
+      keyFor = k; return keyP = subtle.importKey('raw', unb64(k), {name: 'AES-GCM'}, false, ['encrypt', 'decrypt'])
+    }
+    function put(name, o) {
+      return key().then(function (k) { var iv = crypto.getRandomValues(new Uint8Array(12))
+        return subtle.encrypt({name: 'AES-GCM', iv: iv, additionalData: te.encode(name)}, k, te.encode(JSON.stringify(o))).then(function (ct) { return files().filePut({name: name, data: b64(iv) + ':' + b64(ct)}) })
+      }).then(function (r) { if (!r || !r.ok) throw Error('not stored') })
+    }
+    function get(name) {
+      return files().fileGet({name: name}).then(function (r) {
+        if (!r || !r.data) return null
+        var x = r.data.split(':')
+        return key().then(function (k) { return subtle.decrypt({name: 'AES-GCM', iv: unb64(x[0]), additionalData: te.encode(name)}, k, unb64(x[1])) }).then(function (pt) { return JSON.parse(td.decode(pt)) })
+      })
+    }
+    function nameOf(phone) { return subtle.digest('SHA-256', te.encode('noow-history:' + LS.get('noow-chat-hkey') + ':' + phone)).then(function (h) { return hex(h).slice(0, 32) }) }
+    function month(at) { var d = new Date(at); return d.getUTCFullYear() * 100 + d.getUTCMonth() + 1 }
+    function del(names) { return names.length ? files().fileDel({names: names}) : Promise.resolve() }
+    function list() { return files().fileList({}).then(function (r) { return (r && r.names) || [] }) }
+    function index() { if (idx) return Promise.resolve(idx); return get('index').then(function (o) { return idx = o || {p: {}, q: []} }) }
+    function saveIndex() { return idx ? put('index', idx) : Promise.resolve() }
+    function keepMs() { var d = prefs().keep; return d ? d * 864e5 : 0 }
+    // one person: {id: row}. row = id, m mine, a time, s seen, e expires, d deleted, t text
+    function load(phone) {
+      if (H[phone]) return H[phone]
+      H[phone] = nameOf(phone).then(function (n) {
+        return list().then(function (all) { var mine = all.filter(function (x) { return x.indexOf('c-' + n + '-') === 0 })
+          return Promise.all(mine.map(get)).then(function (parts) {
+            var h = {n: n, r: {}}; parts.forEach(function (o) { (o || []).forEach(function (r) { h.r[r.id] = r }) })
+            return h })
+        })
+      })
+      H[phone].catch(function () { delete H[phone] })
+      return H[phone]
+    }
+    function save(phone, months) {      // one after the other for each person
+      var go = function () { return load(phone).then(function (h) { return Promise.all(Object.keys(months).map(function (mo) {
+        var rows = Object.keys(h.r).map(function (k) { return h.r[k] }).filter(function (r) { return month(r.a) === +mo }), name = 'c-' + h.n + '-' + mo
+        return rows.length ? put(name, rows) : del([name]) })) }) }
+      return busy[phone] = (busy[phone] || Promise.resolve()).then(go, go)
+    }
+    function mediaOf(t) { var e = unenv(t); if (e && e.k === 'g') return mediaOf(e.b); if (e && e.k === 'once') return e.media ? mediaInfo(e.media) : null; if (e && e.k === 'reply') return null; return isMedia(t) ? mediaInfo(t) : null }
+    function mediaNames(i) { var o = []; for (var n = 0; n < Math.min(+i.n || 0, 60); n++) o.push('m-' + String(i.id).toLowerCase() + '-' + n); return o }
+    function change(phone, fn) {      // fn(row) -> true: changed, null: remove
+      return load(phone).then(function (h) {
+        var mo = {}, gone = []
+        Object.keys(h.r).forEach(function (id) { var r = h.r[id], was = r.t, x = fn(r); if (x === undefined || x === false) return
+          mo[month(r.a)] = 1; if (x === null) delete h.r[id]
+          var i = mediaOf(was); if (i && (x === null || r.t !== was)) gone = gone.concat(mediaNames(i)) })
+        if (!Object.keys(mo).length) return
+        return save(phone, mo).then(function () { return del(gone) })
+      })
+    }
+    function tidy(phone) { var lim = keepMs(), now = Date.now(); return change(phone, function (r) { return (r.e && r.e < now) || (lim && r.a < now - lim) ? null : undefined }) }
+    function open1(key1, body) { var x = String(body).split(':'); if (x[0] !== 'e1') return Promise.reject(Error('plain'))
+      return aesFor(key1).then(function (k) { return subtle.decrypt({name: 'AES-GCM', iv: unb64(x[1])}, k, unb64(x[2])) }).then(function (pt) { return td.decode(pt) }) }
+    function take(rows) {
+      var by = {}, ok = []
+      return Promise.all(rows.map(function (m) {
+        var known = peers()[m.peer]
+        // first the key that this phone trusts; a message that can not be opened stays on the server (the chat shows it with a warning)
+        return (known ? open1(known, m.body) : Promise.reject()).catch(function () { return known || !m.pubkey ? Promise.reject() : open1(m.pubkey, m.body) }).then(function (t) {
+          (by[m.peer] = by[m.peer] || []).push({id: m.id, m: m.mine ? 1 : 0, a: m.at, e: m.exp || 0, t: t, k: m.pubkey || '', n: m.name || ''}) }, function () {})
+      })).then(function () { return index() }).then(function (ix) {
+        return Promise.all(Object.keys(by).map(function (phone) {
+          return load(phone).then(function (h) {
+            var mo = {}
+            by[phone].forEach(function (r) {
+              var x = ix.p[phone] = ix.p[phone] || {}; if (!(x.id > r.id)) { x.id = r.id; x.at = r.a; x.m = r.m } if (r.k) x.k = r.k; if (r.n) x.n = r.n
+              if (!h.r[r.id]) { var i = mediaOf(r.t); if (i && !r.m) ix.q.push({id: i.id, n: i.n}); h.r[r.id] = {id: r.id, m: r.m, a: r.a, s: 0, e: r.e, d: 0, t: r.t}; mo[month(r.a)] = 1 }
+            })
+            return save(phone, mo).then(function () { by[phone].forEach(function (r) { ok.push(r.id) }) })
+          })
+        }))
+      }).then(saveIndex).then(function () { return ok })
+    }
+    function sync() {
+      if (!on()) { start(); return Promise.resolve(false) }
+      if (running) { again = true; return running }
+      var after = 0, round = 0
+      var go = function () {
+        return rpc('noow_chat_sync', {p_after: after}).then(function (r) {
+          if (!r || !Array.isArray(r.msgs)) return false
+          if (!r.msgs.length) return true
+          return take(r.msgs).then(function (ok) {
+            after = r.msgs[r.msgs.length - 1].id
+            return (ok.length ? rpc('noow_chat_got', {p_ids: ok}) : Promise.resolve()).then(function () { return r.msgs.length < 200 || ++round > 50 ? true : go() })
+          })
+        })
+      }
+      running = go().catch(function () { return false }).then(function (x) { running = null; if (again) { again = false; return sync() } setTimeout(fetchMedia, 50); return x })
+      return running
+    }
+    // photos, videos and voice messages come to this phone by themselves, then they leave the server
+    var pulling = false
+    function fetchMedia() {
+      if (pulling || !on()) return; pulling = true
+      index().then(function next(ix) {
+        var i = ix.q[0]; if (!i) return
+        return pull(i).then(function () { ix.q.shift(); return saveIndex().then(function () { return next(ix) }) }, function (e) {
+          if (e && e.error === 'no_media') { ix.q.shift(); return saveIndex().then(function () { return next(ix) }) } })      // offline: later
+      }).then(function () { pulling = false }, function () { pulling = false })
+    }
+    function pull(i) {
+      var names = mediaNames(i), n = 0
+      return (function next() {
+        if (n >= names.length) return rpc('noow_chat_got', {p_media: [i.id]})
+        return part(i, n, true).then(function () { n++; return next() })
+      })()
+    }
+    function part(i, n, only) {
+      var name = mediaNames(i)[n]
+      return files().fileGet({name: name}).then(function (r) {
+        if (r && r.data) return only ? true : r.data
+        return rpc('noow_chat_media_get', {p_id: i.id, p_n: n}).then(function (x) {
+          if (!x || typeof x.d !== 'string') throw x || {error: 'offline'}
+          return files().filePut({name: name, data: x.d}).then(function (w) { if (only && !(w && w.ok)) throw {error: 'full'}; return x.d }, function (e) { if (only) throw e; return x.d })
+        })
+      })
+    }
+    function mineMedia(id, n, data) { return on() ? files().filePut({name: 'm-' + String(id).toLowerCase() + '-' + n, data: data}).then(function (w) { return !!(w && w.ok) }, function () { return false }) : Promise.resolve(false) }
+    // the same answer as the server gave before, but with the texts from this phone
+    var LIMIT = {}
+    function thread(phone, after, first, all) {
+      return (first ? sync() : Promise.resolve()).then(function () { return rpc('noow_chat_thread2', {p_with: phone, p_after: first ? 0 : after}) }).then(function (r) {
+        if (!r || !Array.isArray(r.msgs)) return r
+        return load(phone).then(function (h) { return r.msgs.some(function (m) { return !m.deleted && m.body !== '~' && !h.r[m.id] }) ? sync().then(function () { return r }) : r })
+      }).then(function (r) {
+        var off = !r || r.error; if (off && r && r.error && r.error !== 'offline') return r
+        if (off) r = {msgs: [], gone: [], timer: 0, off: true}
+        var st = {}, gone = {}; r.msgs.forEach(function (m) { st[m.id] = m }); (r.gone || []).forEach(function (id) { gone[id] = 1 })
+        return change(phone, function (x) {
+          var m = st[x.id], ch = false
+          if (gone[x.id] || (m && m.deleted)) { if (x.e) return null; if (!x.d) { x.d = 1; x.t = ''; ch = true } return ch }
+          if (m && m.seen && !x.s) { x.s = 1; ch = true }
+          return ch
+        }).then(function () { return first ? tidy(phone) : null }).then(function () { return load(phone) }).then(function (h) {
+          var ids = Object.keys(h.r).map(Number).sort(function (a, b) { return a - b }).filter(function (id) { return !h.r[id].h }), total = ids.length, lim = all ? 3000 : LIMIT[phone] || 400
+          if (first) ids = ids.slice(-lim); else ids = ids.filter(function (id) { return id > after || st[id] })
+          var out = ids.map(function (id) { var x = h.r[id]; return {id: x.id, mine: !!x.m, at: x.a, seen: !!x.s, exp: x.e || null, deleted: !!x.d, t: x.t, body: ''} })
+          r.msgs.forEach(function (m) { if (!h.r[m.id] && !m.deleted && m.body !== '~') out.push(m) })      // could not be opened: shown as before, with the warning
+          out.sort(function (a, b) { return a.id - b.id })
+          r.msgs = out; r.more = first && total > lim
+          return r
+        })
+      })
+    }
+    function text(phone, id) { return load(phone).then(function (h) { var x = h.r[id]; return x && !x.h ? x.t : null }) }
+    // something in the list that this phone does not have yet?
+    function need(rows) { return Promise.all(rows.map(function (c) { return c.deleted || c.last_body === '~' ? false : text(c.phone, c.last_id).then(function (t) { return t == null }) })).then(function (l) { return l.some(Boolean) ? sync() : null }) }
+    function people(rows) {      // chats whose lines are no longer on the server stay in the list
+      return index().then(function (ix) {
+        var have = {}; rows.forEach(function (c) { have[c.phone] = 1 })
+        return Promise.all(Object.keys(ix.p).filter(function (p) { return !have[p] }).map(function (p) { return load(p).then(function (h) {
+          var last = Object.keys(h.r).map(Number).sort(function (a, b) { return b - a }).filter(function (id) { return !h.r[id].h })[0], x = h.r[last]; if (!x) return
+          rows.push({phone: p, name: ix.p[p].n || '', pubkey: peers()[p] || ix.p[p].k, avatar_v: 0, has_avatar: false, last_body: '~', deleted: !!x.d, mine: !!x.m, at: x.a, last_id: last, unread: 0, blocked: false, timer: 0}) }) }))
+          .then(function () { return rows })
+      })
+    }
+    function hide(phone, id) { return on() ? change(phone, function (r) { if (r.id !== id) return; r.h = 1; r.t = ''; return true }) : Promise.resolve() }
+    function onceDone(phone, id) { return on() ? change(phone, function (r) { if (r.id !== id) return; var e = unenv(r.t), g = e && e.k === 'g'; r.t = g ? env({k: 'g', g: e.g, n: e.n, mem: e.mem, u: e.u, b: env({k: 'once', media: ''})}) : env({k: 'once', media: ''}); return true }) : Promise.resolve() }
+    // "Delete chat": the messages really leave this phone
+    function purge(phone, gid) { return on() ? sync().then(function () { return change(phone, function (r) { var e = unenv(r.t), g = e && e.k === 'g' ? e.g : null; return (gid ? g === gid : !g) ? null : undefined }) }) : Promise.resolve() }
+    function tidyAll() { return on() ? index().then(function (ix) { return Promise.all(Object.keys(ix.p).map(tidy)) }) : Promise.resolve() }
+    function empty() { return on() ? sync().then(function () { return list() }).then(del).then(function () { H = {}; idx = null }) : Promise.resolve() }
+    function wipe() { var N = files(); H = {}; idx = null; keyP = null; hkSaved = ''; LS.del('noow-chat-hkey'); if (N) N.fileList({}).then(function (r) { return N.fileDel({names: (r && r.names) || []}) }).catch(function () {}) }
+    /* backup: one file, closed with a password that nobody else knows (PBKDF2, 600 000 rounds, AES-GCM). Texts, no photos. */
+    function pwKey(pw, salt) { return subtle.importKey('raw', te.encode(pw), 'PBKDF2', false, ['deriveKey']).then(function (k) { return subtle.deriveKey({name: 'PBKDF2', salt: salt, iterations: 600000, hash: 'SHA-256'}, k, {name: 'AES-GCM', length: 256}, false, ['encrypt', 'decrypt']) }) }
+    function backup(pw) {
+      return sync().then(index).then(function (ix) { return Promise.all(Object.keys(ix.p).map(function (p) { return load(p).then(function (h) { return [p, Object.keys(h.r).map(function (k) { return h.r[k] }).filter(function (r) { return !r.h && !r.e })] }) })).then(function (l) {
+        var o = {v: 1, phone: me.phone, at: Date.now(), p: ix.p, rows: {}, groups: LS.get('noow-chat-groups') || '{}'}; l.forEach(function (x) { o.rows[x[0]] = x[1] })
+        var salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12))
+        return pwKey(pw, salt).then(function (k) { return subtle.encrypt({name: 'AES-GCM', iv: iv}, k, te.encode(JSON.stringify(o))) }).then(function (ct) { return 'NOOW1:' + b64(salt) + ':' + b64(iv) + ':' + b64(ct) })
+      }) })
+    }
+    function restore(text1, pw) {
+      var x = String(text1).trim().split(':'); if (x[0] !== 'NOOW1' || x.length !== 4) return Promise.reject({error: 'not_backup'})
+      return pwKey(pw, unb64(x[1])).then(function (k) { return subtle.decrypt({name: 'AES-GCM', iv: unb64(x[2])}, k, unb64(x[3])) }).catch(function () { throw {error: 'bad_password'} }).then(function (pt) {
+        var o = JSON.parse(td.decode(pt)), n = 0; if (o.phone !== me.phone) throw {error: 'other_number'}
+        return index().then(function (ix) { return Promise.all(Object.keys(o.rows).map(function (p) { return load(p).then(function (h) {
+          var mo = {}; o.rows[p].forEach(function (r) { if (!h.r[r.id]) { h.r[r.id] = r; mo[month(r.a)] = 1; n++ } })
+          var a = ix.p[p] || {}, b = o.p[p] || {}; if (!(a.id >= b.id)) ix.p[p] = Object.assign({}, b, a.k ? {k: a.k} : {})
+          return save(p, mo) }) })) }).then(saveIndex).then(function () {
+          try { var g = JSON.parse(o.groups), mine = groups(), add = false; for (var id in g) if (!mine[id]) { mine[id] = g[id]; add = true } if (add) LS.set('noow-chat-groups', JSON.stringify(mine)) } catch (e) {}
+          return n })
+      })
+    }
+    return {on: on, start: start, sync: sync, thread: thread, text: text, need: need, people: people, hide: hide, onceDone: onceDone, purge: purge, tidyAll: tidyAll, empty: empty, wipe: wipe, part: part, mineMedia: mineMedia, backup: backup, restore: restore, LIMIT: LIMIT, _load: load}
+  })()
 
   /* ---------- styles ---------- */
   var css = document.createElement('style')
@@ -384,7 +586,7 @@
   var WALLC = ['#0f121a', '#000000', '#1b2a4a', '#0d3b2e', '#3a0d1a', '#3b2a14', '#2d1b4e', '#33373f', '#e9e4dc', '#dcefe6', '#dbe6f5', '#f3dce4']
   var FS = {s: '13.5px', m: '15px', l: '17.5px'}
   function prefs() { var o = {}; try { o = JSON.parse(LS.get('noow-chat-prefs') || '{}') || {} } catch (e) {}
-    return {bubble: BUB[o.bubble] ? o.bubble : 'red', dim: o.dim >= 0 && o.dim <= 70 ? +o.dim : 15, blur: o.blur >= 0 && o.blur <= 20 ? +o.blur : 0, relay: !!o.relay, cover: o.cover !== false, lockMin: [0, 1, 5, 15].indexOf(o.lockMin) >= 0 ? o.lockMin : 1, wall: WALL[o.wall] || o.wall === 'photo' || /^#[0-9a-f]{6}$/i.test(o.wall || '') ? o.wall : 'wave', size: FS[o.size] ? o.size : 'm',
+    return {keep: [0, 1, 7, 30].indexOf(o.keep) >= 0 ? o.keep : 0, bubble: BUB[o.bubble] ? o.bubble : 'red', dim: o.dim >= 0 && o.dim <= 70 ? +o.dim : 15, blur: o.blur >= 0 && o.blur <= 20 ? +o.blur : 0, relay: !!o.relay, cover: o.cover !== false, lockMin: [0, 1, 5, 15].indexOf(o.lockMin) >= 0 ? o.lockMin : 1, wall: WALL[o.wall] || o.wall === 'photo' || /^#[0-9a-f]{6}$/i.test(o.wall || '') ? o.wall : 'wave', size: FS[o.size] ? o.size : 'm',
       enter: o.enter !== false, sound: o.sound !== false, vib: o.vib !== false, ring: RINGS[o.ring] && o.rset ? o.ring : 'iphone', tone: TONES[o.tone] && o.tset ? o.tone : 'iphone', rset: !!o.rset, tset: !!o.tset, badge: o.badge === 'one' || o.badge === 'off' ? o.badge : 'count'} }
   function savePrefs(patch) { var c = prefs(); for (var k in patch) c[k] = patch[k]; LS.set('noow-chat-prefs', JSON.stringify(c)); applyPrefs() }
   // wallpapers: one for all chats, or a different one for a single chat. Photos stay in this phone's own storage (IndexedDB).
@@ -645,7 +847,7 @@
     rpc('noow_chat_unread').then(function (n) {
       if (typeof n !== 'number') return
       badge.hidden = n <= 0; badge.textContent = n > 99 ? '99+' : String(n); if (!STANDALONE) gearBadge(n)
-      badgeSet(n)
+      badgeSet(n); if (n) hist.sync()
       if (n > lastUnread && !driving()) beep('msg')
       lastUnread = n
     })
@@ -1207,6 +1409,7 @@
       c[it.key] = Math.max(+new Date(it.at || 0), 1); delete l1[it.key]
       if (it.kind === 'p' && it.unread) rpc('noow_chat_thread2', {p_with: it.c.phone, p_after: 999999999})      // so that the number on the icon goes down too
     })
+    items.forEach(function (it) { if (it.kind === 'p') hist.purge(it.key); else ((it.G && it.G.mem) || []).forEach(function (p) { if (p !== me.phone) hist.purge(p, it.G.id) }) })
     LS.set('noow-chat-cleared', JSON.stringify(c)); LS.set('noow-chat-last1', JSON.stringify(l1))
     names.forEach(function (n) { var o = lsJ(n, {}); items.forEach(function (it) { delete o[it.key] }); LS.set(n, JSON.stringify(o)) })
     kcSave()
@@ -1299,9 +1502,12 @@
   // every chat for the list: people and groups (group messages are hidden inside the 1:1 chats)
   function chatItems(secretOnly, mode) {
     return rpc('noow_chat_inbox').then(function (rows) {
-      if (!Array.isArray(rows)) return Promise.reject(rows)
+      if (!Array.isArray(rows)) { if (!(hist.on() && (!rows || rows.error === 'offline'))) return Promise.reject(rows); rows = [] }
+      if (!hist.on()) { hist.start(); return rows }
+      return hist.need(rows).then(function () { return hist.people(rows) })
+    }).then(function (rows) {
       rememberPeople(rows)
-      return Promise.all(rows.map(function (c) { return c.deleted ? '' : decryptFrom(c.pubkey, c.last_body).catch(function () { return '' }) })).then(function (texts) {
+      return Promise.all(rows.map(function (c) { if (c.deleted) return ''; var srv = function () { return c.last_body === '~' ? '' : decryptFrom(c.pubkey, c.last_body).catch(function () { return '' }) }; return hist.on() ? hist.text(c.phone, c.last_id).then(function (t) { return t == null ? srv() : t }, srv) : srv() })).then(function (texts) {
         var items = [], gi = {}, last1 = lsJ('noow-chat-last1', {})
         rows.forEach(function (c, i) {
           var t = texts[i], e = unenv(t)
@@ -1635,16 +1841,20 @@
           for (var i = 0; i < data.length; i += PART) parts.push(data.slice(i, i + PART))
           return rpc('noow_chat_media_begin', {p_to: to, p_size: data.length, p_chunks: parts.length}).then(function (m) {
             if (!m || !m.id) throw m || {error: 'offline'}
-            var n = 0
+            var n = 0, kept = 0
             function next() {
               if (n >= parts.length) return Promise.resolve()
               var k = n
               return rpc('noow_chat_media_put', {p_id: m.id, p_n: k, p_data: parts[k]}).then(function (x) {
                 if (!x || !x.ok) throw x || {error: 'offline'}
+                return hist.mineMedia(m.id, k, parts[k])
+              }).then(function (w) {
+                if (w) kept++
                 n++; onProgress && onProgress(n / parts.length); return next()
               })
             }
             return next().then(function () {
+              if (kept === parts.length) keptMedia[m.id] = 1
               return MEDIA_MARK + JSON.stringify({m: isAud ? 'aud' : isVid ? 'vid' : 'img', id: m.id, n: parts.length, k: b64(r[1]), iv: b64(iv), mime: p.mime,
                 size: p.bytes.byteLength, th: p.meta.th || '', w: p.meta.w || 0, h: p.meta.h || 0, d: p.meta.d || 0})
             })
@@ -1653,16 +1863,16 @@
       })
     })
   }
-  var mediaCache = {}
+  var mediaCache = {}, keptMedia = {}
   function mediaSent(id, msg, n) {
-    rpc('noow_chat_media_sent', {p_id: id, p_msg: msg}).then(function (r) { if (!(r && r.ok) && (!r || r.error === 'offline') && (n || 0) < 3) setTimeout(function () { mediaSent(id, msg, (n || 0) + 1) }, 4000) }, function () {})
+    rpc('noow_chat_media_sent', {p_id: id, p_msg: msg}).then(function (r) { if (r && r.ok && keptMedia[id]) rpc('noow_chat_got', {p_media: [id]}); if (!(r && r.ok) && (!r || r.error === 'offline') && (n || 0) < 3) setTimeout(function () { mediaSent(id, msg, (n || 0) + 1) }, 4000) }, function () {})
   }
   function downloadMedia(info, onProgress) {
     if (mediaCache[info.id]) return mediaCache[info.id]
     var parts = [], n = 0
     function next() {
       if (n >= info.n) return Promise.resolve()
-      return rpc('noow_chat_media_get', {p_id: info.id, p_n: n}).then(function (x) {
+      return (hist.on() ? hist.part(info, n).then(function (d) { return {d: d} }) : rpc('noow_chat_media_get', {p_id: info.id, p_n: n})).then(function (x) {
         if (!x || typeof x.d !== 'string') throw x || {error: 'offline'}
         parts.push(x.d); n++; onProgress && onProgress(n / info.n); return next()
       })
@@ -2058,6 +2268,7 @@
             var s = lsJ('noow-chat-once', {}); s[onceKey(o.m.id)] = 1; LS.set('noow-chat-once', JSON.stringify(s))
             w.lastChild.textContent = 'Photo · opened'; w.onclick = null
             sendEnv({k: 'opened', id: o.m.id}, true)
+            if (G) (o.m.copyIds || []).forEach(function (c) { hist.onceDone(c.p, c.id) }); else hist.onceDone(phone, o.m.id)
           }
         }, function () { w.lastChild.textContent = '⚠️ Could not open' })
       }
@@ -2107,12 +2318,13 @@
         }
         menu.appendChild(dl)
       }
-      var hm = el('button', null, 'Delete for me'); hm.onclick = function () { menu.remove(); menu = null; var h = hiddenSet(); h[G ? o.m.id : o.m.id] = 1; LS.set('noow-chat-hidden', JSON.stringify(h)); removeMsg(o.m.id) }
+      var hm = el('button', null, 'Delete for me'); hm.onclick = function () { menu.remove(); menu = null; var h = hiddenSet(); h[G ? o.m.id : o.m.id] = 1; LS.set('noow-chat-hidden', JSON.stringify(h)); if (G) (o.m.copyIds || []).forEach(function (c) { hist.hide(c.p, c.id) }); else hist.hide(phone, o.m.id); removeMsg(o.m.id) }
       var cl = el('button', null, 'Cancel'); cl.onclick = function () { menu.remove(); menu = null }
       menu.appendChild(hm); menu.appendChild(cl); root.appendChild(menu)
     }
     function hiddenSet() { try { return JSON.parse(LS.get('noow-chat-hidden') || '{}') || {} } catch (e) { return {} } }
     function fetchThread(withPhone, after, first) {
+      if (hist.on()) return hist.thread(withPhone, after, first, !!G)
       return rpc('noow_chat_thread2', {p_with: withPhone, p_after: first ? 0 : after}).then(function (r) {
         if (r && r.error === 'server_missing') return rpc('noow_chat_thread', {p_with: withPhone, p_after: first ? 0 : after}).then(function (rows) { return Array.isArray(rows) ? {msgs: rows, gone: [], timer: 0} : rows })
         return r
@@ -2138,7 +2350,7 @@
         peer = r; timerNow = r.timer || 0; setSub()
         var hid = hiddenSet(); (r.gone || []).forEach(function (id) { var o = byId[id]; if (o && !o.gone) removeOrMark(id) })
         var rows = r.msgs.filter(function (m) { return !hid[m.id] })
-        return Promise.all(rows.map(function (m) { return byId[m.id] || m.deleted ? '' : decryptFrom(pub, m.body) })).then(function (texts) {
+        return Promise.all(rows.map(function (m) { return byId[m.id] || m.deleted ? '' : m.t != null ? m.t : decryptFrom(pub, m.body) })).then(function (texts) {
           if (view !== 'thread:' + key) return
           var out = []
           rows.forEach(function (m, i) {
@@ -2150,6 +2362,10 @@
           var lm = out.filter(function (m) { return (unenv(m.text) || {}).k !== 'react' }).pop()
           if (lm) { var l1 = lsJ('noow-chat-last1', {}); if (!l1[phone] || l1[phone].at <= lm.at) { l1[phone] = {at: lm.at, p: (lm.mine ? 'You: ' : '') + previewText(lm.text)}; LS.set('noow-chat-last1', JSON.stringify(l1)) } }
           finish(out, first, 0, atEnd)
+          if (r.more && !msgs.querySelector('.earlier')) {
+            var eb = el('button', 'ghost earlier', 'Earlier messages'); eb.type = 'button'; eb.style.cssText = 'width:auto;align-self:center;padding:8px 16px'
+            eb.onclick = function () { hist.LIMIT[phone] = (hist.LIMIT[phone] || 400) + 1000; thread(phone, name, blocked, pub) }; msgs.insertBefore(eb, msgs.firstChild)
+          }
         })
       })
     }
@@ -2163,7 +2379,7 @@
           for (var k in byId) { var o = byId[k]; (o.m.copyIds || []).forEach(function (c) { if (c.p === p && !c.seen && c.id - 1 < after) after = c.id - 1 }) }
           return fetchThread(p, after, first).then(function (r) {
             if (!r || !Array.isArray(r.msgs)) return []
-            return Promise.all(r.msgs.map(function (m) { return m.deleted ? '' : decryptFrom(pk, m.body).catch(function () { return '' }) })).then(function (texts) {
+            return Promise.all(r.msgs.map(function (m) { return m.deleted ? '' : m.t != null ? m.t : decryptFrom(pk, m.body).catch(function () { return '' }) })).then(function (texts) {
               var out = []
               r.msgs.forEach(function (m, i) {
                 lastIds[p] = Math.max(lastIds[p] || 0, m.id)
@@ -2498,6 +2714,7 @@
       var url = SITE + '/chat/', ln = el('button', 'ghost', url); ln.type = 'button'; b.appendChild(ln)
       ln.onclick = function () { if (navigator.share) navigator.share({url: url}).catch(function () {}); else { try { navigator.clipboard.writeText(url) } catch (e) {} ln.textContent = 'Link copied' } }
     }
+    if (hist.on()) b.appendChild(el('p', 'note', 'The old messages stay on this phone. To take them along: You → Privacy → Backup with a password.'))
     var code = newCode()
     loadKeys().then(function (kp) {
       var payload = JSON.stringify({device: device, secret: secret, key: {priv: kp.jwk, pub: kp.pub}, me: me})
@@ -2544,16 +2761,43 @@
   }
 
   if (STANDALONE) {
-    var start = function () { kcStart().then(function () { open(); if (me) setTimeout(kcSave, 1500) }) }
+    var start = function () { kcStart().then(function () { hist.start(); open(); if (me) setTimeout(function () { kcSave(); hist.tidyAll() }, 1500) }) }
     if (document.body) start(); else document.addEventListener('DOMContentLoaded', start)
   }
 
   function wipeChat() {
     me = null; var N1 = callPlugin(); if (N1) N1.clear().catch(function () {}); LS.del('noow-chat-voip'); voipToken = ''
-    ;['noow-chat-me', 'noow-chat-key', 'noow-chat-last', 'noow-chat-device', 'noow-chat-secret', 'noow-chat-peers', 'noow-chat-verified', 'noow-chat-pin', 'noow-chat-pin-tries', 'noow-chat-spin', 'noow-chat-spin-tries', 'noow-chat-walls', 'noow-chat-wallimg', 'noow-chat-groups', 'noow-chat-stars', 'noow-chat-pins', 'noow-chat-secretchats', 'noow-chat-contacts', 'noow-chat-archived', 'noow-chat-favs', 'noow-chat-pubs', 'noow-chat-names'].forEach(function (k) { LS.del(k) })
-    kcClear(); try { indexedDB.deleteDatabase('noow-chat-walls') } catch (e) {}
+    ;['noow-chat-me', 'noow-chat-key', 'noow-chat-last', 'noow-chat-device', 'noow-chat-secret', 'noow-chat-peers', 'noow-chat-verified', 'noow-chat-pin', 'noow-chat-pin-tries', 'noow-chat-spin', 'noow-chat-spin-tries', 'noow-chat-walls', 'noow-chat-wallimg', 'noow-chat-groups', 'noow-chat-stars', 'noow-chat-pins', 'noow-chat-secretchats', 'noow-chat-contacts', 'noow-chat-archived', 'noow-chat-favs', 'noow-chat-pubs', 'noow-chat-names', 'noow-chat-last1', 'noow-chat-calllog', 'noow-chat-hidden', 'noow-chat-once', 'noow-chat-cleared'].forEach(function (k) { LS.del(k) })
+    hist.wipe(); kcClear(); try { indexedDB.deleteDatabase('noow-chat-walls') } catch (e) {}
     device = uuid(); secret = rnd(24); LS.set('noow-chat-device', device); LS.set('noow-chat-secret', secret)
     wallUrl = {}; pubCache = {}; keyPair = null; aesCache = {}; unlockedAt = 0; badge.hidden = true
+  }
+  function backupView() {
+    view = 'settings:backup'
+    var b = page2('Backup', function () { settingsView('privacy') }), N = callPlugin()
+    b.appendChild(el('p', 'cdf', 'A backup is one file with your messages (no photos), closed with a password. Keep it in Files or iCloud Drive. Nobody can open it without the password, also not NooW. If you forget the password, the backup is lost.'))
+    var p1 = el('input'), p2 = el('input'), err = el('p', 'err'); err.setAttribute('role', 'alert')
+    ;[[p1, 'Password (at least 10 characters)'], [p2, 'The password again']].forEach(function (x) { x[0].type = 'password'; x[0].autocomplete = 'new-password'; x[0].placeholder = x[1]; x[0].setAttribute('aria-label', x[1]); x[0].style.cssText = 'width:100%;margin:0 0 10px'; b.appendChild(x[0]) })
+    b.appendChild(err)
+    var mk = el('button', 'primary', 'Make a backup'); mk.type = 'button'; b.appendChild(mk)
+    mk.onclick = function () {
+      if (p1.value.length < 10) { err.textContent = 'The password needs at least 10 characters.'; return }
+      if (p1.value !== p2.value) { err.textContent = 'The two passwords are not the same.'; return }
+      mk.disabled = true; err.textContent = 'Working…'
+      hist.backup(p1.value).then(function (t) { var d = new Date(); return N.fileShare({name: 'NooW-backup-' + d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2) + '.noow', data: t}) })
+        .then(function () { err.style.color = '#4cd97b'; err.textContent = 'Choose "Save to Files".'; p1.value = p2.value = '' }, function () { err.style.color = ''; err.textContent = 'The backup did not work. Try again.' }).then(function () { mk.disabled = false })
+    }
+    b.appendChild(el('div', 'cdt', 'Bring a backup back'))
+    var pw = el('input'); pw.type = 'password'; pw.autocomplete = 'off'; pw.placeholder = 'Password of the backup'; pw.setAttribute('aria-label', 'Password of the backup'); pw.style.cssText = 'width:100%;margin:0 0 10px'; b.appendChild(pw)
+    var f = el('input'); f.type = 'file'; f.style.display = 'none'; b.appendChild(f)
+    var rs = el('button', 'ghost', 'Choose the backup file'); rs.type = 'button'; b.appendChild(rs); var e2 = el('p', 'err'); e2.setAttribute('role', 'alert'); b.appendChild(e2)
+    rs.onclick = function () { if (!pw.value) { e2.textContent = 'Write the password first.'; return } f.click() }
+    f.onchange = function () {
+      var x = f.files && f.files[0]; f.value = ''; if (!x) return
+      e2.textContent = 'Working…'; rs.disabled = true
+      fileBytes(x).then(function (u) { return hist.restore(td.decode(u), pw.value) }).then(function (n) { e2.style.color = '#4cd97b'; e2.textContent = n ? n + (n === 1 ? ' message is back.' : ' messages are back.') : 'All of these messages are here already.'; pw.value = '' }, function (e) {
+        e2.style.color = ''; e2.textContent = {bad_password: 'Wrong password.', not_backup: 'This is not a NooW backup.', other_number: 'This backup belongs to another number.'}[e && e.error] || 'It did not work. Try again.' }).then(function () { rs.disabled = false })
+    }
   }
   function deleteAccount() {
     if (!confirm('Delete your chat account and all your messages?')) return
@@ -2929,6 +3173,18 @@
         }))
       })
       b.appendChild(el('div', 'cdt', 'Disappearing messages')); b.appendChild(el('p', 'cdf', 'Set them for each chat: open it → ⋮ → Disappearing messages.'))
+      if (hist.on()) {
+        b.appendChild(el('div', 'cdt', 'Delete old messages on this phone'))
+        var kp = seg3([[0, 'Never'], [1, '1 day'], [7, '7 days'], [30, '30 days']], c.keep, function (v) {
+          if (v && !confirm('Messages and photos older than ' + (v === 1 ? '1 day' : v + ' days') + ' are deleted from this phone, now and every day. They can not be brought back.\n\nContinue?')) { settingsView('privacy'); return }
+          savePrefs({keep: v}); hist.tidyAll() }); kp.style.cssText = 'margin:0 0 8px;background:#181b24;border-radius:14px'; b.appendChild(kp)
+        card(b, 'History', [
+          line({icon: 'key', color: '#1f9d55', title: 'Backup with a password', sub: 'For a new or a lost phone', go: backupView}),
+          line({icon: 'trash', color: '#d2042d', title: 'Delete all chats on this phone', red: true, go: function () {
+            if (!confirm('Delete all messages and photos on this phone? The other people keep theirs. This can not be undone.')) return
+            chatItems(false, 'all').then(function (items) { return hist.empty().then(function () { deleteChats(items); alert('All chats are deleted from this phone.') }) }).catch(function (e) { alert(errText(e)) }) }})],
+          'Messages and photos leave our server as soon as both phones have them, at the latest after 14 days. The history is only on the phones. We can not delete screenshots or copies that another person made.')
+      }
       return
     }
     if (page === 'chats') {
@@ -2975,13 +3231,13 @@
     }
     if (page === 'help') {
       view = 'settings:help'; b = page2('Help', back)
-      card(b, null, [line({title: 'Privacy and rules', go: function () { if (BUNDLED) window.open(SITE + '/privacy/', '_blank'); else location.href = '/privacy/' }}), line({title: 'Version', value: '310', go: function () { if (++techN >= 7) { techN = 0; tech = !tech; settingsView('help') } }}), callPlugin() && tech ? line({title: 'Call screen', sub: LS.get('noow-chat-real') ? 'Sound of the last call: ' + LS.get('noow-chat-real') : '', value: LS.get('noow-chat-voip') === 'on' ? 'Ready' : 'Not ready: ' + (LS.get('noow-chat-voip') || 'no token')}) : null])
+      card(b, null, [line({title: 'Privacy and rules', go: function () { if (BUNDLED) window.open(SITE + '/privacy/', '_blank'); else location.href = '/privacy/' }}), line({title: 'Version', value: '311', go: function () { if (++techN >= 7) { techN = 0; tech = !tech; settingsView('help') } }}), callPlugin() && tech ? line({title: 'Call screen', sub: LS.get('noow-chat-real') ? 'Sound of the last call: ' + LS.get('noow-chat-real') : '', value: LS.get('noow-chat-voip') === 'on' ? 'Ready' : 'Not ready: ' + (LS.get('noow-chat-voip') || 'no token')}) : null])
       var sd = lsJ('noow-chat-sound', null)
       if (sd && tech) card(b, 'Sound of the last call', [line({title: 'Outputs', sub: (sd.list || []).join(' | ') || 'none'}), line({title: 'Result', sub: sd.last || '-'})])
       if (tech && LS.get('noow-chat-clog')) {
         var rp = el('pre', 'cdf'); rp.style.cssText = 'white-space:pre-wrap;user-select:text;-webkit-user-select:text'; rp.textContent = LS.get('noow-chat-clog')
         var rh = line({title: 'Copy report', sub: 'Only steps and times of the last call: no names, no numbers', go: function () {
-          var t = 'NooW 310 | ' + rp.textContent
+          var t = 'NooW 311 | ' + rp.textContent
           navigator.clipboard.writeText(t).then(function () { rh.querySelector('small').textContent = 'Copied. Paste it in the chat with Claude.' }, function () { rh.querySelector('small').textContent = 'Hold the text below and copy it.' })
         }})
         card(b, 'Last call, step by step', [rh]); b.appendChild(rp)

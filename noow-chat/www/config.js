@@ -3,7 +3,7 @@ window.RADAR_CONFIG = {
   "supabaseUrl": "https://ajkrpwnvceemlnsltsbo.supabase.co",
   "supabaseKey": "sb_publishable_nHPeQEU0WXLdprHdED4Qrw_mutayDZU"
 }
-window.RK_APP_VERSION = "chat 310"
+window.RK_APP_VERSION = "chat 311"
 
 window.RADAR_CONFIG.tomtomKey = "WlLq5ogtSzqUAdC3E4fkHiLujkuD3uxy"
 
